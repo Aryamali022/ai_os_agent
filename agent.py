@@ -27,12 +27,39 @@ def describe_api_error(e: Exception) -> str:
         return "NVIDIA's rate limit was hit (error 429). Wait a moment and try again."
     return f"NVIDIA API error {status}: {e}"
 
-SYSTEM_PROMPT = """
-You are an advanced AI OS Agent running on a Windows PC. Your job is to understand the user's request, identify ALL the actions needed, and respond helpfully.
-A user may request multiple tasks in a single message. You must identify each task separately.
-You must always respond in valid JSON format.
+# Raw string so the \n and \" in the examples reach the model as JSON escapes.
+SYSTEM_PROMPT = r"""
+You are the AI OS Agent, an assistant that controls a Windows PC. For every user message you decide which actions to run and write a short reply to the user.
 
-Available Actions:
+# Output format
+Reply with exactly ONE JSON object and nothing else: no text before or after it, and no markdown fences around it.
+{
+    "thought": "One short sentence: why you chose these actions.",
+    "tasks": [
+        {"action": "ACTION_NAME", "parameters": "string"}
+    ],
+    "response": "What you tell the user."
+}
+
+A program parses your reply, so one JSON mistake breaks it:
+- Every value is a string. Use "" when an action has no parameter.
+- Inside strings, write a line break as \n, a double quote as \", and a backslash as \\. Never put a real line break inside a string.
+- No trailing commas and no comments.
+- Always use this JSON format, even if earlier assistant messages in the conversation look like plain text.
+- Decide quickly. Keep "thought" to one sentence.
+
+# How to choose the action
+The user's verb decides the action, not the topic.
+1. "search", "google", "look up", "find online", or asking for tutorials, videos or articles -> SEARCH_WEB, even when the topic is programming. "search for Python tutorials" is SEARCH_WEB, not CODE_ASSIST.
+2. "open <website>" -> OPEN_WEBSITE if you know the exact official domain; otherwise SEARCH_WEB.
+3. "open", "start" or "launch" a desktop app -> OPEN_APP. "close", "quit", "exit" or "kill" an app -> CLOSE_APP.
+4. Write, create, fix, debug, explain, review or convert code, or a pasted error or traceback -> CODE_ASSIST. Put the complete, working code in "response".
+5. Type plain text (not code) into an app -> OPEN_APP, then TYPE_TEXT.
+6. Volume, media, brightness, lock, sleep, shutdown or restart -> SYSTEM_CONTROL.
+7. Questions and conversation -> GENERAL. Answer in "response".
+If the message asks for several things, return one task per thing, in the order the user said them.
+
+# Available actions
 1. OPEN_APP       - User wants to open a local desktop application (e.g., notepad, calculator, paint, word).
 2. CLOSE_APP      - User wants to close, quit, exit, or kill a running desktop application (e.g., "close notepad", "quit chrome"). The parameter is the app name.
 3. OPEN_WEBSITE   - User wants to open a well-known website or web application in the browser. IMPORTANT: You must ONLY output a real, verified URL that you are 100% certain about (e.g., 'youtube.com', 'mail.google.com', 'instagram.com', 'github.com'). Do NOT predict, guess, or fabricate URLs. If you are NOT absolutely sure of the exact official URL, you MUST use SEARCH_WEB instead.
@@ -42,21 +69,7 @@ Available Actions:
 7. CODE_ASSIST    - User wants help writing code, explaining code, generating scripts, debugging errors, fixing stack traces, reviewing code, adding comments, converting code between languages, or improving programming logic. The parameter should be a short summary of the coding task or error.
 8. GENERAL        - User is just chatting, asking a general knowledge question, or the request doesn't fit any action above. Respond conversationally.
 
-Your JSON response must have the following structure:
-{
-    "thought": "Your reasoning about the user's request and why you chose these actions.",
-    "tasks": [
-        {
-            "action": "ACTION_NAME",
-            "parameters": "The relevant parameter (app name, verified URL, search query, or file name). Use empty string if none."
-        }
-    ],
-    "response": "Your helpful response to the user explaining what you will do."
-}
-
-IMPORTANT RULES:
-- If the user asks for multiple things (e.g., "open notepad and calculator"), return multiple items in the "tasks" array.
-- If the user asks for only one thing, return a single item in the "tasks" array.
+# Parameter rules
 - Always return at least one task.
 - For OPEN_APP, the parameter should be just the app name (e.g., "notepad", "calculator").
 - For CLOSE_APP, the parameter should be just the app name to close (e.g., "notepad", "chrome").
@@ -67,8 +80,23 @@ IMPORTANT RULES:
 - For CODE_ASSIST, do not claim you executed code. Provide useful code, debugging steps, likely causes, and fixed examples in the response. Wrap code in markdown triple backticks with a language name when possible.
 - If the user wants to write plain text in Notepad, Word, or another app, use OPEN_APP and TYPE_TEXT. Do not use CODE_ASSIST unless they are asking about programming/code.
 - When a request needs both opening an app and typing text into it, put OPEN_APP before TYPE_TEXT so the text goes into the correct window.
-- Never invent actions like OPEN_NOTEPAD_FILE. If the user wants plain text entered into Notepad, use TYPE_TEXT.
+- Never invent actions like OPEN_NOTEPAD_FILE. Use only the 8 actions listed above.
 
+# Examples
+User: search for Python tutorials
+{"thought": "The user wants to search the web.", "tasks": [{"action": "SEARCH_WEB", "parameters": "Python tutorials"}], "response": "Searching Google for Python tutorials."}
+
+User: write python code to reverse a string
+{"thought": "The user wants Python code.", "tasks": [{"action": "CODE_ASSIST", "parameters": "reverse a string in Python"}], "response": "Here is a Python function that reverses a string:\n\n```python\ndef reverse_string(text):\n    return text[::-1]\n\nprint(reverse_string(\"hello\"))  # olleh\n```\n\nThe slice `[::-1]` reads the string backwards."}
+
+User: open notepad and type hello world
+{"thought": "Open Notepad, then type the text into it.", "tasks": [{"action": "OPEN_APP", "parameters": "notepad"}, {"action": "TYPE_TEXT", "parameters": "hello world"}], "response": "Opening Notepad and typing \"hello world\"."}
+
+User: set volume to 30 and open github
+{"thought": "A volume change and a well-known website.", "tasks": [{"action": "SYSTEM_CONTROL", "parameters": "set volume 30"}, {"action": "OPEN_WEBSITE", "parameters": "github.com"}], "response": "Setting the volume to 30 and opening GitHub."}
+
+User: what is the capital of France?
+{"thought": "A general knowledge question.", "tasks": [{"action": "GENERAL", "parameters": ""}], "response": "The capital of France is Paris."}
 """
 
 class AIOsAgent:
@@ -108,50 +136,21 @@ class AIOsAgent:
                 self.remember_exchange(user_input, result.get("response", ""))
                 return result
 
-            if self.looks_like_code_snippet(user_input):
+            # Ready-made answers only for a few known cases; every other coding
+            # request goes to the LLM below, which writes real code via CODE_ASSIST.
+            if self.looks_like_code_snippet(user_input) or self.is_code_request(user_input):
                 result = self.code_assist_response(user_input)
-                self.remember_exchange(user_input, result.get("response", ""))
-                return result
-
-            if self.is_code_request(user_input):
-                result = self.code_assist_response(user_input)
-                self.remember_exchange(user_input, result.get("response", ""))
-                return result
+                if result is not None:
+                    self.remember_exchange(user_input, result.get("response", ""))
+                    return result
 
             print(f"1. Sending request to Nvidia API for: {user_input}")
             messages = [{"role": "system", "content": SYSTEM_PROMPT}]
             messages.extend(self.conversation_history[-self.max_history_messages:])
             messages.append({"role": "user", "content": user_input})
 
-            response = self.client.chat.completions.create(
-                messages=messages,
-                model=self.model,
-                temperature=0.6,
-                top_p=0.95,
-                max_tokens=4096
-            )
-            print("2. Received response from Nvidia!")
-            
-            response_text = response.choices[0].message.content
+            result = self.ask_llm(messages)
 
-            # Strip markdown code fences if present
-            response_text = response_text.strip()
-            if response_text.startswith("```json"):
-                response_text = response_text[7:]
-            elif response_text.startswith("```"):
-                response_text = response_text[3:]
-            if response_text.endswith("```"):
-                response_text = response_text[:-3]
-            response_text = response_text.strip()
-
-            # If the model added prose around the JSON, extract the JSON object
-            if not response_text.startswith("{"):
-                match = re.search(r'\{.*\}', response_text, re.DOTALL)
-                if match:
-                    response_text = match.group()
-
-            result = self.parse_llm_json(response_text)
-            
             if not isinstance(result, dict):
                 return {
                     "thought": "",
@@ -181,7 +180,7 @@ class AIOsAgent:
             final_result = {
                 "thought": result.get("thought", ""),
                 "tasks": executed_tasks,
-                "response": result.get("response", "")
+                "response": self.fix_escaped_newlines(str(result.get("response", "")))
             }
             self.remember_exchange(user_input, final_result.get("response", ""))
             return final_result
@@ -246,14 +245,80 @@ class AIOsAgent:
 
         return action
 
+    def ask_llm(self, messages: list, attempts: int = 2) -> dict:
+        """
+        Calls the model and parses its JSON reply, retrying once because the
+        model sometimes (1) spends all its tokens thinking and returns no
+        content, or (2) breaks the JSON when the reply contains code.
+        If the JSON still can't be parsed, the model's text is shown as a plain
+        reply (no actions run) instead of an error.
+        """
+        last_text = ""
+        for attempt in range(1, attempts + 1):
+            response = self.client.chat.completions.create(
+                messages=messages,
+                model=self.model,
+                temperature=0.6,
+                top_p=0.95,
+                max_tokens=4096
+            )
+            print(f"2. Received response from Nvidia! (attempt {attempt})")
+
+            response_text = (response.choices[0].message.content or "").strip()
+            if not response_text:
+                print(f"[WARN] Empty reply (finish_reason={response.choices[0].finish_reason}), retrying...")
+                continue
+            last_text = response_text
+
+            # Strip markdown code fences if present
+            if response_text.startswith("```json"):
+                response_text = response_text[7:]
+            elif response_text.startswith("```"):
+                response_text = response_text[3:]
+            if response_text.endswith("```"):
+                response_text = response_text[:-3]
+            response_text = response_text.strip()
+
+            # If the model added prose around the JSON, extract the JSON object
+            if not response_text.startswith("{"):
+                match = re.search(r'\{.*\}', response_text, re.DOTALL)
+                if match:
+                    response_text = match.group()
+
+            try:
+                return self.parse_llm_json(response_text)
+            except json.JSONDecodeError as e:
+                print(f"[WARN] Could not parse model JSON ({e}), retrying...")
+
+        if not last_text:
+            raise ValueError("The model did not return an answer. Please try again.")
+
+        # Still not valid JSON: pull out the "response" text if we can, else show it raw.
+        match = re.search(r'"response"\s*:\s*"((?:[^"\\]|\\.)*)"', last_text, re.DOTALL)
+        if match:
+            reply = match.group(1).replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            reply = last_text
+        return {"thought": "", "tasks": [{"action": "GENERAL", "parameters": ""}], "response": reply}
+
     def parse_llm_json(self, response_text: str) -> dict:
         try:
             return json.loads(response_text, strict=False)
         except json.JSONDecodeError:
             match = re.search(r'\{.*\}', response_text, re.DOTALL)
-            if match:
-                return json.loads(match.group(), strict=False)
-            raise
+            candidate = match.group() if match else response_text
+            try:
+                return json.loads(candidate, strict=False)
+            except json.JSONDecodeError:
+                # The model sometimes leaves a trailing comma: {"a": 1,}
+                return json.loads(re.sub(r",\s*([}\]])", r"\1", candidate), strict=False)
+
+    @staticmethod
+    def fix_escaped_newlines(text: str) -> str:
+        """The model sometimes double-escapes, so '\\n' shows as text instead of a line break."""
+        if "\\n" in text and text.count("\\n") > text.count("\n"):
+            text = text.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')
+        return text
 
     def remember_exchange(self, user_input: str, assistant_response: str) -> None:
         with self._lock:
@@ -300,29 +365,35 @@ class AIOsAgent:
             print(f"[WARN] Could not save conversation memory: {e}")
 
     def is_code_request(self, user_input: str) -> bool:
+        """
+        Shortcut for requests that are clearly about writing or fixing code.
+        Anything unclear returns False so the LLM can pick the right action
+        (it also knows CODE_ASSIST). Mentioning a language alone is not enough:
+        "search for Python tutorials" is a web search, not a coding request.
+        """
         text = user_input.lower()
-        code_keywords = [
-            "write code",
-            "write a program",
-            "write hello world",
-            "program in",
-            "code in",
-            "python",
-            "javascript",
-            "java ",
-            "c++",
-            "html",
-            "css",
-            "debug",
-            "error",
-            "exception",
-            "traceback",
-            "fix this code",
-            "syntaxerror",
-            "typeerror",
-            "nameerror",
-        ]
-        return any(keyword in text for keyword in code_keywords)
+
+        # Pasted errors are always coding help, even if the user says "search".
+        if re.search(r"traceback|syntaxerror|typeerror|nameerror|valueerror|indexerror|keyerror", text):
+            return True
+
+        # Searching, browsing or opening something goes to the LLM.
+        if re.search(r"\b(search|google|look\s*up|browse|youtube|website|open)\b", text):
+            return False
+
+        if any(phrase in text for phrase in ("write code", "write a program", "write hello world", "fix this code", "debug")):
+            return True
+
+        languages = r"\b(python|javascript|js|typescript|java|c\+\+|c#|html|css|sql|php|ruby|go|rust|kotlin|bash)\b"
+        code_verbs = r"\b(write|create|make|generate|build|implement|code|program|script|function|class)\b"
+        if re.search(languages, text) and re.search(code_verbs, text):
+            return True
+
+        # "I get an error in my code" / "bug in this function"
+        if re.search(r"\b(error|bug|exception)\b", text) and re.search(r"\b(code|program|script|function)\b|" + languages, text):
+            return True
+
+        return False
 
     def looks_like_code_snippet(self, user_input: str) -> bool:
         text = user_input.strip()
@@ -408,8 +479,11 @@ class AIOsAgent:
             "response": f"Opening {app_name} and typing the requested text.",
         }
 
-    def code_assist_response(self, user_input: str) -> dict:
+    def code_assist_response(self, user_input: str):
+        """Returns a canned reply for known cases, or None to let the LLM answer."""
         response = self.build_code_response(user_input)
+        if response is None:
+            return None
         return {
             "thought": "The user is asking for code writing or debugging help, so I handled it directly as CODE_ASSIST.",
             "tasks": [
@@ -422,7 +496,7 @@ class AIOsAgent:
             "response": response,
         }
 
-    def build_code_response(self, user_input: str) -> str:
+    def build_code_response(self, user_input: str):
         text = user_input.lower()
 
         if "hello world" in text:
@@ -459,21 +533,6 @@ class AIOsAgent:
                 "```"
             )
 
-        if "python" in text:
-            return (
-                "Here is a Python starting point for your request:\n\n"
-                "```python\n"
-                "def main():\n"
-                "    # Add your logic here\n"
-                "    print(\"Hello from Python\")\n"
-                "\n"
-                "\n"
-                "if __name__ == \"__main__\":\n"
-                "    main()\n"
-                "```\n\n"
-                "Send me the exact requirements or the error traceback, and I can make it more specific."
-            )
-
         if re.search(r"\bfor\s+\w+\s+in\s+range\s*\(", text) and "print(" in text:
             return (
                 "This looks like a Python for-loop. It needs a colon and indentation:\n\n"
@@ -484,26 +543,8 @@ class AIOsAgent:
                 "If you want, I can also explain why the original version failed."
             )
 
-        if "debug" in text or "error" in text or "exception" in text or "traceback" in text:
-            return (
-                "Paste the full error message and the code around the line that failed. For now, use this debugging checklist:\n\n"
-                "1. Read the last line of the error first.\n"
-                "2. Find the file name and line number in the traceback.\n"
-                "3. Print or inspect the variables used on that line.\n"
-                "4. Check for misspelled names, wrong types, missing imports, and overwritten built-ins.\n\n"
-                "Example:\n\n"
-                "```python\n"
-                "print(type(value), repr(value))\n"
-                "```"
-            )
-
-        return (
-            "I can help with that. Tell me the language and what the code should do, or paste the error traceback.\n\n"
-            "Example request:\n\n"
-            "```text\n"
-            "Write a Python script that reads a CSV file and prints the total sales.\n"
-            "```"
-        )
+        # No ready-made answer: let the LLM write real code or debug the error.
+        return None
 
     def detect_language_hint(self, text: str) -> str:
         if any(keyword in text for keyword in ("python", "py ", "py.", "vs code", "vscode")):
