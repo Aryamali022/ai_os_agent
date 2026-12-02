@@ -8,7 +8,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=20260618-sidebar">
 </head>
 <body>
     <div class="app-container">
@@ -21,6 +21,14 @@
                 </div>
             </div>
             <div class="sidebar-info">
+                <a href="http://127.0.0.1:5000/browser-agent" class="browser-agent-btn">
+                    <span class="ba-btn-icon">🧩</span>
+                    <span class="ba-btn-text">
+                        <strong>Use Browser Agent</strong>
+                        <small>Control your browser with AI</small>
+                    </span>
+                    <span class="ba-btn-arrow">→</span>
+                </a>
                 <div class="info-card">
                     <div class="info-title">Capabilities</div>
                     <ul class="info-list">
@@ -29,12 +37,13 @@
                         <li>🌐 Open Websites</li>
                         <li>🔍 Search the Web</li>
                         <li>🔊 System &amp; Media Control</li>
+                        <li>💻 Code Writing &amp; Debugging</li>
                         <li>💬 General Chat</li>
                     </ul>
                 </div>
                 <div class="info-card">
                     <div class="info-title">Model</div>
-                    <p class="info-detail">Llama 3.1 8B Instruct</p>
+                    <p class="info-detail">Nemotron 3.5 Lightning</p>
                     <p class="info-sub">Powered by Nvidia</p>
                 </div>
                 <div class="info-card">
@@ -64,8 +73,13 @@
         <!-- Main Chat Area -->
         <main class="chat-area">
             <div class="chat-header">
-                <h1>AI OS Agent</h1>
-                <p>Your intelligent desktop assistant</p>
+                <div class="chat-header-top">
+                    <div>
+                        <h1>AI OS Agent</h1>
+                        <p>Your intelligent desktop assistant</p>
+                    </div>
+                    <button type="button" id="newChatBtn" class="new-chat-btn">New Chat</button>
+                </div>
             </div>
 
             <div class="chat-messages" id="chatMessages">
@@ -78,6 +92,8 @@
                         <button class="chip" onclick="sendSuggestion('close notepad')">Close Notepad</button>
                         <button class="chip" onclick="sendSuggestion('open youtube')">Open YouTube</button>
                         <button class="chip" onclick="sendSuggestion('search for Python tutorials')">Search Python Tutorials</button>
+                        <button class="chip" onclick="sendSuggestion('write a Python function to reverse a string')">Write Code</button>
+                        <button class="chip" onclick="sendSuggestion('debug this error: TypeError object is not callable')">Debug Error</button>
                         <button class="chip" onclick="sendSuggestion('turn the volume up')">Volume Up</button>
                         <button class="chip" onclick="sendSuggestion('lock my pc')">Lock PC</button>
                     </div>
@@ -113,6 +129,6 @@
         </main>
     </div>
 
-    <script src="/static/script.js"></script>
+    <script src="/static/script.js?v=20260617-new-chat"></script>
 </body>
 </html>

@@ -1,7 +1,9 @@
 const chatMessages = document.getElementById('chatMessages');
 const messageInput = document.getElementById('messageInput');
 const sendBtn = document.getElementById('sendBtn');
-const welcomeMessage = document.querySelector('.welcome-message');
+let welcomeMessage = document.querySelector('.welcome-message');
+const newChatBtn = document.getElementById('newChatBtn');
+const welcomeTemplate = welcomeMessage ? welcomeMessage.outerHTML : '';
 
 // Always point to the FastAPI backend (works from Live Server or any other host)
 const API_BASE = "http://127.0.0.1:5000";
@@ -13,6 +15,8 @@ const ACTION_ICONS = {
     OPEN_WEBSITE: '🌐',
     SEARCH_WEB: '🔍',
     SYSTEM_CONTROL: '🔊',
+    TYPE_TEXT: '⌨️',
+    CODE_ASSIST: '💻',
     GENERAL: '💬',
     ERROR: '⚠️',
 };
@@ -21,6 +25,44 @@ function sendSuggestion(text) {
     messageInput.value = text;
     messageInput.focus();
     document.getElementById('sendBtn').click();
+}
+
+async function startNewChat() {
+    const confirmed = window.confirm('Start a new chat? This will clear the conversation history.');
+    if (!confirmed) return;
+
+    try {
+        if (window.speechSynthesis) {
+            window.speechSynthesis.cancel();
+            const mic = document.getElementById('micBtn');
+            if (mic) mic.classList.remove('speaking');
+        }
+
+        if (isListening && typeof stopListening === 'function') {
+            stopListening();
+        }
+
+        const response = await fetch(`${API_BASE}/memory/clear`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            }
+        });
+
+        if (!response.ok) {
+            const errData = await response.json().catch(() => null);
+            throw new Error(errData ? errData.detail : `Server returned HTTP ${response.status}`);
+        }
+
+        chatMessages.innerHTML = welcomeTemplate;
+        welcomeMessage = document.querySelector('.welcome-message');
+        messageInput.value = '';
+        messageInput.focus();
+        scrollToBottom();
+    } catch (error) {
+        console.error('Could not start a new chat:', error);
+        alert(`Could not clear conversation: ${error.message}`);
+    }
 }
 
 async function handleSubmit(event) {
@@ -55,6 +97,8 @@ async function handleSubmit(event) {
 
     // Show Typing Indicator
     const typingId = showTypingIndicator();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     try {
         const response = await fetch(`${API_BASE}/chat`, {
@@ -62,7 +106,8 @@ async function handleSubmit(event) {
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ message: text })
+            body: JSON.stringify({ message: text }),
+            signal: controller.signal
         });
 
         if (!response.ok) {
@@ -85,8 +130,14 @@ async function handleSubmit(event) {
     } catch (error) {
         console.error('Error:', error);
         removeElement(typingId);
-        appendMessage('bot', `⚠️ ${error.message}`);
+        const message = error.name === 'AbortError'
+            ? 'The request took too long. Try again, or restart the backend if it keeps happening.'
+            : error instanceof TypeError && error.message === 'Failed to fetch'
+            ? 'Backend is offline. Start it with .\\start_backend.ps1, then open http://127.0.0.1:5000/.'
+            : error.message;
+        appendMessage('bot', `⚠️ ${message}`);
     } finally {
+        clearTimeout(timeoutId);
         messageInput.disabled = false;
         sendBtn.disabled = false;
         messageInput.focus();
@@ -118,10 +169,7 @@ function appendBotResponse(data) {
     const messageDiv = document.createElement('div');
     messageDiv.className = 'message bot';
 
-    // Response text
-    const textP = document.createElement('p');
-    textP.textContent = data.response;
-    messageDiv.appendChild(textP);
+    appendFormattedText(messageDiv, data.response);
 
     // Render task results (skip GENERAL since those are just chat)
     if (data.tasks && data.tasks.length > 0) {
@@ -175,6 +223,24 @@ function appendBotResponse(data) {
     scrollToBottom();
 }
 
+function appendBotTranscript(text) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'message-wrapper bot';
+
+    const messageDiv = document.createElement('div');
+    messageDiv.className = 'message bot';
+    appendFormattedText(messageDiv, text);
+
+    const metaDiv = document.createElement('div');
+    metaDiv.className = 'message-meta';
+    metaDiv.textContent = 'AI OS Agent';
+
+    wrapper.appendChild(messageDiv);
+    wrapper.appendChild(metaDiv);
+    chatMessages.appendChild(wrapper);
+    scrollToBottom();
+}
+
 function showTypingIndicator() {
     const id = 'typing-' + Date.now();
     const indicator = document.createElement('div');
@@ -197,8 +263,176 @@ function removeElement(id) {
     if (el) el.remove();
 }
 
+function appendFormattedText(container, text) {
+    const parts = String(text || '').split(/```(\w+)?\n?([\s\S]*?)```/g);
+
+    for (let i = 0; i < parts.length; i++) {
+        if (i % 3 === 0) {
+            appendTextBlock(container, parts[i]);
+        } else if (i % 3 === 1) {
+            const language = parts[i] || 'code';
+            const code = parts[i + 1] || '';
+            appendCodeBlock(container, language, code);
+            i++;
+        }
+    }
+}
+
+function appendTextBlock(container, text) {
+    if (!text) return;
+
+    text.split(/\n{2,}/).forEach(block => {
+        const trimmed = block.trim();
+        if (!trimmed) return;
+
+        const p = document.createElement('p');
+        p.textContent = trimmed;
+        container.appendChild(p);
+    });
+}
+
+function appendCodeBlock(container, language, code) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'code-block';
+
+    const header = document.createElement('div');
+    header.className = 'code-header';
+
+    const label = document.createElement('span');
+    label.textContent = language;
+
+    const pre = document.createElement('pre');
+    const codeEl = document.createElement('code');
+    codeEl.textContent = code.trim();
+    const status = document.createElement('div');
+    status.className = 'code-status hidden';
+
+    if (hasCodeActions(language)) {
+        const actions = document.createElement('div');
+        actions.className = 'code-actions';
+
+        const saveBtn = createCodeButton('Save', () => handleCodeAction('save', language, code, status));
+        const runBtn = createCodeButton('Run', () => handleCodeAction('run', language, code, status));
+        const vscodeBtn = createCodeButton('VS Code', () => handleCodeAction('open-vscode', language, code, status));
+
+        actions.appendChild(saveBtn);
+        actions.appendChild(runBtn);
+        actions.appendChild(vscodeBtn);
+        header.appendChild(label);
+        header.appendChild(actions);
+    } else {
+        label.classList.add('code-language-label');
+        header.appendChild(label);
+    }
+
+    pre.appendChild(codeEl);
+    wrapper.appendChild(header);
+    wrapper.appendChild(pre);
+    wrapper.appendChild(status);
+    container.appendChild(wrapper);
+}
+
+function hasCodeActions(language) {
+    const normalized = String(language || '').toLowerCase().trim();
+    return ['python', 'javascript', 'java', 'cpp', 'csharp', 'html', 'css', 'powershell', 'ps1', 'js', 'py'].includes(normalized);
+}
+
+function createCodeButton(label, onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'code-action-btn';
+    button.textContent = label;
+    button.addEventListener('click', onClick);
+    return button;
+}
+
+async function handleCodeAction(action, language, code, statusEl) {
+    const filename = suggestFilename(language);
+    setCodeStatus(statusEl, `${actionLabel(action)}...`);
+
+    try {
+        const response = await fetch(`${API_BASE}/code/${action}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                code: code.trim(),
+                language,
+                filename
+            })
+        });
+
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.detail || `Server returned HTTP ${response.status}`);
+        }
+
+        const lines = [data.message];
+        if (data.path) lines.push(data.path);
+        if (data.output) lines.push('', data.output);
+        setCodeStatus(statusEl, lines.join('\n'), data.ok ? 'success' : 'error');
+    } catch (error) {
+        setCodeStatus(statusEl, error.message, 'error');
+    }
+}
+
+function actionLabel(action) {
+    if (action === 'open-vscode') return 'Opening VS Code';
+    return action.charAt(0).toUpperCase() + action.slice(1);
+}
+
+function setCodeStatus(statusEl, text, type = '') {
+    statusEl.className = `code-status ${type}`.trim();
+    statusEl.textContent = text;
+}
+
+function suggestFilename(language) {
+    const normalized = String(language || 'text').toLowerCase();
+    const extensions = {
+        python: 'py',
+        py: 'py',
+        javascript: 'js',
+        js: 'js',
+        html: 'html',
+        css: 'css',
+        powershell: 'ps1',
+        ps1: 'ps1'
+    };
+    return `snippet.${extensions[normalized] || 'txt'}`;
+}
+
 function scrollToBottom() {
     chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+async function loadConversationHistory() {
+    if (!chatMessages) return;
+
+    try {
+        const response = await fetch(`${API_BASE}/memory`);
+        if (!response.ok) return;
+
+        const data = await response.json();
+        const messages = Array.isArray(data.messages) ? data.messages : [];
+        if (messages.length === 0) return;
+
+        if (welcomeMessage && welcomeMessage.parentNode) {
+            welcomeMessage.parentNode.removeChild(welcomeMessage);
+        }
+
+        messages.forEach(message => {
+            if (!message || typeof message.content !== 'string') return;
+
+            if (message.role === 'user') {
+                appendMessage('user', message.content);
+            } else if (message.role === 'assistant') {
+                appendBotTranscript(message.content);
+            }
+        });
+    } catch (error) {
+        console.warn('Could not restore chat history:', error);
+    }
 }
 
 function escapeHtml(text) {
@@ -398,3 +632,9 @@ if (messageInput) {
         }
     });
 }
+
+if (newChatBtn) {
+    newChatBtn.addEventListener('click', startNewChat);
+}
+
+void loadConversationHistory();
